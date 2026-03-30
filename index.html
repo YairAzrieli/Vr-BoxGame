@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Neon-Fit VR - Final Release</title>
+  <script src="https://aframe.io/releases/1.4.2/aframe.min.js"></script>
+  
+  <script>
+    // --- DYNAMIC GRID TEXTURE ---
+    window.onload = () => {
+      const canvas = document.createElement('canvas');
+      canvas.id = 'gridTexture';
+      canvas.width = 512; canvas.height = 512;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#050011'; ctx.fillRect(0, 0, 512, 512);
+      ctx.strokeStyle = '#00ffff'; ctx.lineWidth = 4;
+      ctx.shadowBlur = 15; ctx.shadowColor = '#00ffff';
+      for(let i = 0; i <= 512; i += 64) {
+        ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i, 512); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(0, i); ctx.lineTo(512, i); ctx.stroke();
+      }
+      document.body.appendChild(canvas);
+      canvas.style.display = 'none'; 
+    };
+
+    // --- AUDIO SYNTHESIZER ---
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    function playSound(type) {
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.connect(gain); gain.connect(audioCtx.destination);
+      
+      if (type === 'ding') {
+        osc.type = 'sine'; osc.frequency.setValueAtTime(1046.50, audioCtx.currentTime); 
+        gain.gain.setValueAtTime(0.2, audioCtx.currentTime); gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.4);
+        osc.start(); osc.stop(audioCtx.currentTime + 0.4);
+      } else if (type === 'glitch') {
+        osc.type = 'sawtooth'; osc.frequency.setValueAtTime(100, audioCtx.currentTime); osc.frequency.linearRampToValueAtTime(20, audioCtx.currentTime + 0.5);
+        gain.gain.setValueAtTime(0.5, audioCtx.currentTime); gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.5);
+        osc.start(); osc.stop(audioCtx.currentTime + 0.5);
+      } else if (type === 'beep') { 
+        osc.type = 'sine'; osc.frequency.setValueAtTime(440, audioCtx.currentTime);
+        gain.gain.setValueAtTime(0.2, audioCtx.currentTime); gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.2);
+        osc.start(); osc.stop(audioCtx.currentTime + 0.2);
+      } else if (type === 'go') { 
+        osc.type = 'sine'; osc.frequency.setValueAtTime(880, audioCtx.currentTime);
+        gain.gain.setValueAtTime(0.3, audioCtx.currentTime); gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.4);
+        osc.start(); osc.stop(audioCtx.currentTime + 0.4);
+      }
+    }
+
+    // --- NEON HAND TRAILS ---
+    AFRAME.registerComponent('hand-trail', {
+      schema: { color: {type: 'color', default: '#ffffff'} },
+      init: function() {
+        this.lastPos = new THREE.Vector3();
+        this.dropRate = 40; 
+        this.lastDrop = 0;
+        this.sceneEl = document.querySelector('a-scene');
+      },
+      tick: function(time) {
+        if (time - this.lastDrop < this.dropRate) return;
+        this.lastDrop = time;
+
+        let currentPos = new THREE.Vector3();
+        this.el.object3D.getWorldPosition(currentPos);
+
+        if (currentPos.distanceTo(this.lastPos) > 0.01) {
+          let particle = document.createElement('a-sphere');
+          particle.setAttribute('radius', '0.04');
+          particle.setAttribute('color', this.data.color);
+          particle.setAttribute('material', `emissive: ${this.data.color}; emissiveIntensity: 0.8; transparent: true; opacity: 0.6; shader: flat`);
+          particle.setAttribute('position', currentPos);
+          particle.setAttribute('animation__scale', 'property: scale; to: 0 0 0; dur: 300; easing: easeOutQuad');
+          
+          this.sceneEl.appendChild(particle);
+          setTimeout(() => { if(particle.parentNode) particle.parentNode.removeChild(particle); }, 300);
+          this.lastPos.copy(currentPos);
+        }
+      }
+    });
+
+    // --- SCROLLING FLOOR ANIMATION ---
+    AFRAME.registerComponent('scroll-texture', {
+      tick: function (time, timeDelta) {
+        const material = this.el.getObject3D('mesh').material;
+        const gameManager = document.querySelector('[game-manager]');
+        if (material && material.map && gameManager && gameManager.components['game-manager'].isPlaying) {
+          material.map.offset.y -= (timeDelta / 1000) * 0.5; 
+        }
+      }
+    });
+
+    // --- GAME MANAGER ---
+    AFRAME.registerComponent('game-manager', {
+      schema: { score: {type: 'int', default: 0}, highScore: {type: 'int', default: 0} },
+      init: function () {
+        this.isPlaying = false;
+        this.isCountingDown = false;
+        this.scoreText = document.querySelector('#scoreText');
+        this.startMenu = document.querySelector('#startMenu');
+        this.damageScreen = document.querySelector('#damageScreen');
+        this.wallSystem = document.querySelector('[wall-system]').components['wall-system'];
+
+        let savedScore = localStorage.getItem('neonFitHighScore');
+        if (savedScore) {
+          this.data.highScore = parseInt(savedScore);
+          this.updateUI();
+          this.startMenu.setAttribute('value', `NEON-FIT VR\n\nHigh Score: ${this.data.highScore}\nClick or Pull Trigger to Start`);
+        }
+
+        const hands = document.querySelectorAll('.hand');
+        hands.forEach(hand => hand.addEventListener('triggerdown', () => this.startGame()));
+        window.addEventListener('mousedown', () => this.startGame()); 
+      },
+      updateUI: function() {
+        if(this.scoreText) {
+          this.scoreText.setAttribute('value', `Score: ${this.data.score} | High: ${this.data.highScore}`);
+        }
+      },
+      startGame: function () {
+        if (this.isPlaying || this.isCountingDown) return;
+        if (audioCtx.state === 'suspended') audioCtx.resume();
+        
+        this.isCountingDown = true;
+        this.startMenu.setAttribute('visible', 'true');
+        this.wallSystem.clearWalls(); 
+        
+        let count = 3;
+        this.startMenu.setAttribute('value', `GET READY...\n${count}`);
+        playSound('beep');
+
+        let countdownInterval = setInterval(() => {
+          count--;
+          if (count > 0) {
+            this.startMenu.setAttribute('value', `GET READY...\n${count}`);
+            playSound('beep');
+          } else {
+            clearInterval(countdownInterval);
+            this.startMenu.setAttribute('value', `GO!`);
+            playSound('go');
+            
+            setTimeout(() => {
+              this.startMenu.setAttribute('visible', 'false');
+              this.isCountingDown = false;
+              this.isPlaying = true;
+              this.data.score = 0;
+              this.updateUI();
+              this.wallSystem.resetSystem();
+            }, 600);
+          }
+        }, 1000);
+      },
+      addScore: function () {
+        this.data.score++;
+        
+        if (this.data.score > this.data.highScore) {
+          this.data.highScore = this.data.score;
+          localStorage.setItem('neonFitHighScore', this.data.highScore);
+        }
+        
+        this.updateUI();
+        playSound('ding');
+
+        // Progressive Difficulty
+        if (this.data.score % 5 === 0) {
+          this.wallSystem.data.speed += 0.5;
+          this.wallSystem.data.spawnRate = Math.max(1500, this.wallSystem.data.spawnRate - 200);
+        }
+      },
+      takeDamage: function () {
+        this.isPlaying = false;
+        playSound('glitch');
+        
+        this.damageScreen.setAttribute('material', 'opacity', 0.8);
+        setTimeout(() => this.damageScreen.setAttribute('material', 'opacity', 0), 300);
+        
+        this.startMenu.setAttribute('visible', 'true');
+        this.startMenu.setAttribute('value', `CRASHED!\nScore: ${this.data.score}\nHigh Score: ${this.data.highScore}\n\nClick/Trigger to Restart`);
+      }
+    });
+
+    // --- ACTIVE WALL SYSTEM (RESTORED DODGING LOGIC) ---
+    AFRAME.registerComponent('wall-system', {
+      schema: { 
+        baseSpawnRate: {type: 'number', default: 3500},
+        baseSpeed: {type: 'number', default: 6},
+        spawnRate: {type: 'number', default: 3500}, 
+        speed: {type: 'number', default: 6} 
+      },
+      init: function() {
+        this.walls = [];
+        this.timer = 0;
+        this.sceneEl = document.querySelector('a-scene');
+        
+        // Trackers
+        this.head = document.querySelector('#head');
+        this.leftHand = document.querySelector('#leftHand');
+        this.rightHand = document.querySelector('#rightHand');
+        this.gameManager = document.querySelector('[game-manager]').components['game-manager'];
+      },
+      tick: function(time, timeDelta) {
+        if (!this.gameManager.isPlaying) return;
+
+        this.timer += timeDelta;
+        if (this.timer >= this.data.spawnRate) {
+          this.timer = 0;
+          this.spawnWall();
+        }
+
+        const dt = timeDelta / 1000;
+        for (let i = this.walls.length - 1; i >= 0; i--) {
+          let wall = this.walls[i];
+          let pos = wall.getAttribute('position');
+          
+          // Move wall towards player
+          pos.z += this.data.speed * dt;
+          wall.setAttribute('position', pos);
+
+          // Check if it passes the player's body (Z=0)
+          if (pos.z > -0.5 && pos.z < 0.5 && !wall.hasPassed) {
+            wall.hasPassed = true;
+            if (this.checkCollision(wall)) {
+              this.gameManager.takeDamage();
+            } else {
+              this.gameManager.addScore();
+            }
+          }
+
+          // Cleanup missed walls
+          if (pos.z > 5) {
+            wall.parentNode.removeChild(wall);
+            this.walls.splice(i, 1);
+          }
+        }
+      },
+      spawnWall: function() {
+        const wallEl = document.createElement('a-entity');
+        wallEl.setAttribute('position', '0 0 -25');
+        
+        const types = ['tpose', 'crouch', 'shift'];
+        const type = types[Math.floor(Math.random() * types.length)];
+        let blocks = [];
+        
+        // Define solid parts (leaving a hole)
+        if (type === 'crouch') {
+          blocks.push({x: 0, y: 2.8, w: 8, h: 2.4}); 
+        } else if (type === 'shift') {
+          if (Math.random() > 0.5) blocks.push({x: 2, y: 2, w: 4, h: 4}); 
+          else blocks.push({x: -2, y: 2, w: 4, h: 4});
+        } else if (type === 'tpose') {
+          blocks.push({x: 0, y: 0.4, w: 8, h: 0.8}); 
+          blocks.push({x: 0, y: 3.4, w: 8, h: 1.2}); 
+          blocks.push({x: -1.2, y: 1.9, w: 0.8, h: 1.8}); 
+          blocks.push({x: 1.2, y: 1.9, w: 0.8, h: 1.8}); 
+          blocks.push({x: -3, y: 1.9, w: 1.5, h: 1.8}); 
+          blocks.push({x: 3, y: 1.9, w: 1.5, h: 1.8}); 
+        }
+
+        const hue = Math.floor(Math.random() * 60) + 280; 
+        const color = `hsl(${hue}, 100%, 60%)`;
+
+        blocks.forEach(b => {
+          const box = document.createElement('a-box');
+          box.setAttribute('position', `${b.x} ${b.y} 0`);
+          box.setAttribute('width', b.w); box.setAttribute('height', b.h); box.setAttribute('depth', 0.6);
+          box.setAttribute('color', color);
+          box.setAttribute('material', `emissive: ${color}; emissiveIntensity: 0.6; metalness: 0.8`);
+          box.bounds = { minX: b.x - (b.w/2), maxX: b.x + (b.w/2), minY: b.y - (b.h/2), maxY: b.y + (b.h/2) };
+          wallEl.appendChild(box);
+        });
+
+        this.sceneEl.appendChild(wallEl);
+        this.walls.push(wallEl);
+      },
+      checkCollision: function (wall) {
+        // Grab world coordinates of the player's head and hands
+        const nodes = [
+          new THREE.Vector3().setFromMatrixPosition(this.head.object3D.matrixWorld),
+          new THREE.Vector3().setFromMatrixPosition(this.leftHand.object3D.matrixWorld),
+          new THREE.Vector3().setFromMatrixPosition(this.rightHand.object3D.matrixWorld)
+        ];
+        let hit = false;
+        const boxes = wall.querySelectorAll('a-box');
+        
+        boxes.forEach(box => {
+          nodes.forEach(node => {
+            const radius = 0.12; 
+            if (node.x + radius > box.bounds.minX && node.x - radius < box.bounds.maxX &&
+                node.y + radius > box.bounds.minY && node.y - radius < box.bounds.maxY) {
+              hit = true;
+            }
+          });
+        });
+        return hit;
+      },
+      clearWalls: function() {
+        this.walls.forEach(wall => { if(wall.parentNode) wall.parentNode.removeChild(wall); });
+        this.walls = [];
+      },
+      resetSystem: function() {
+        this.clearWalls();
+        this.data.speed = this.data.baseSpeed;
+        this.data.spawnRate = this.data.baseSpawnRate;
+        this.timer = this.data.spawnRate; 
+      }
+    });
+  </script>
+</head>
+<body>
+  <a-scene game-manager wall-system fog="type: exponential; color: #050011; density: 0.08" background="color: #050011">
+    
+    <a-entity id="rig" position="0 0 0">
+      <a-camera id="head" position="0 1.6 0">
+        <a-text id="startMenu" position="0 0 -2" align="center" value="NEON-FIT VR\nClick or Pull Trigger to Start" color="#00ffff" scale="1.5 1.5 1.5"></a-text>
+        <a-text id="scoreText" position="0 0.8 -1.5" align="center" value="Score: 0 | High: 0" color="#ff00ff" scale="0.6 0.6 0.6"></a-text>
+        <a-plane id="damageScreen" position="0 0 -0.5" width="4" height="4" color="#ff0000" material="transparent: true; opacity: 0; shader: flat"></a-plane>
+      </a-camera>
+
+      <a-entity id="leftHand" class="hand" oculus-touch-controls="hand: left" hand-trail="color: #00ffff">
+        <a-sphere radius="0.08" color="#00ffff" material="emissive: #00ffff; emissiveIntensity: 0.8; shader: flat" position="0 0 0"></a-sphere>
+      </a-entity>
+      <a-entity id="rightHand" class="hand" oculus-touch-controls="hand: right" hand-trail="color: #ff00ff">
+        <a-sphere radius="0.08" color="#ff00ff" material="emissive: #ff00ff; emissiveIntensity: 0.8; shader: flat" position="0 0 0"></a-sphere>
+      </a-entity>
+    </a-entity>
+
+    <a-plane position="0 0 0" rotation="-90 0 0" width="100" height="100" material="src: #gridTexture; repeat: 20 20; transparent: true" scroll-texture></a-plane>
+
+    <a-light type="ambient" color="#222"></a-light>
+  </a-scene>
+</body>
+</html>
